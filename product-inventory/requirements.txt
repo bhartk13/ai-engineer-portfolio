@@ -5,3 +5,6 @@ uvicorn>=0.29
 # Only needed for the agent layer (agents.py)
 anthropic>=0.40
 python-dotenv>=1.0
+
+pytest>=8.0
+httpx>=0.27

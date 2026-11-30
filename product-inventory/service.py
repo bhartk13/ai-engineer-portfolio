@@ -33,6 +33,19 @@ CREATE TABLE IF NOT EXISTS skus (
     price       REAL NOT NULL DEFAULT 0 CHECK (price >= 0),
     quantity    INTEGER NOT NULL DEFAULT 0 CHECK (quantity >= 0)
 );
+
+-- Cascade deletes with triggers as well as ON DELETE CASCADE. The foreign key
+-- clause only works on a connection that ran PRAGMA foreign_keys = ON; the
+-- triggers work on any connection (the sqlite3 shell, a script), so a delete
+-- can never leave orphaned offerings or SKUs behind.
+CREATE TRIGGER IF NOT EXISTS products_delete_cascade BEFORE DELETE ON products
+BEGIN
+    DELETE FROM offerings WHERE product_id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS offerings_delete_cascade BEFORE DELETE ON offerings
+BEGIN
+    DELETE FROM skus WHERE offering_id = OLD.id;
+END;
 """
 
 # One entry per level: its parent link, the fields a caller may set, which
@@ -75,12 +88,27 @@ class Invalid(Exception):
     pass
 
 
+def _fold(text):
+    """The form two names are compared in: no surrounding spaces, no case.
+    casefold() handles every alphabet ('CAFÉ' == 'café'); SQLite's own
+    lower() only folds A-Z."""
+    return text.strip().casefold() if isinstance(text, str) else text
+
+
 @contextmanager
-def connect():
+def connect(write=False):
+    """Open the database. Pass write=True for anything that changes data: it
+    takes SQLite's write lock up front (BEGIN IMMEDIATE), so the checks a
+    write makes (is the name free? does the parent exist?) and the write
+    itself are one step. Two requests creating the same name at the same
+    moment run one after the other, and the second sees the first's record."""
     conn = sqlite3.connect(os.getenv("INVENTORY_DB", "inventory.db"))
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")  # needed for ON DELETE CASCADE
+    conn.create_function("fold", 1, _fold, deterministic=True)
+    conn.execute("PRAGMA foreign_keys = ON")
     try:
+        if write:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception:
@@ -149,7 +177,7 @@ def _check_unique(conn, entity, row, exclude_id=None):
     field, scope = _spec(entity)["unique"]
     if field not in row:
         return
-    sql = f"SELECT id, {field} FROM {entity} WHERE lower(trim({field})) = lower(trim(?))"
+    sql = f"SELECT id, {field} FROM {entity} WHERE fold({field}) = fold(?)"
     params = [row[field]]
     if scope:
         sql += f" AND {scope} = ?"
@@ -192,7 +220,7 @@ def _insert(conn, entity, data, parent_id=None):
 
 
 def create(entity, data, parent_id=None):
-    with connect() as conn:
+    with connect(write=True) as conn:
         new_id = _insert(conn, entity, data, parent_id)
     return get(entity, new_id)
 
@@ -207,7 +235,7 @@ def create_tree(data):
     All-or-nothing: if any record is invalid or duplicates an existing one
     (or another record in the same request), nothing is saved and the error
     names the record that failed. Returns the new product as tree() does."""
-    with connect() as conn:
+    with connect(write=True) as conn:
         product_id = _insert_tree(conn, data)
     return tree(product_id)
 
@@ -218,7 +246,7 @@ def create_trees(items):
     index of the failing product, e.g. '[1].offerings[0]: ...'."""
     if not isinstance(items, list):
         raise Invalid("data must be a list of products")
-    with connect() as conn:
+    with connect(write=True) as conn:
         ids = []
         for i, item in enumerate(items):
             try:
@@ -258,13 +286,17 @@ def _insert_tree(conn, data):
     return product_id
 
 
-def get(entity, record_id):
+def _fetch(conn, entity, record_id):
     _spec(entity)
-    with connect() as conn:
-        row = conn.execute(f"SELECT * FROM {entity} WHERE id = ?", (record_id,)).fetchone()
+    row = conn.execute(f"SELECT * FROM {entity} WHERE id = ?", (record_id,)).fetchone()
     if row is None:
         raise NotFound(f"no {entity} record with id {record_id}")
     return dict(row)
+
+
+def get(entity, record_id):
+    with connect() as conn:
+        return _fetch(conn, entity, record_id)
 
 
 def list_all(entity, parent_id=None):
@@ -279,9 +311,9 @@ def list_all(entity, parent_id=None):
 
 def update(entity, record_id, data):
     changes = _clean(entity, data, creating=False)
-    current = get(entity, record_id)  # raises NotFound
     assignments = ", ".join(f"{field} = ?" for field in changes)
-    with connect() as conn:
+    with connect(write=True) as conn:
+        current = _fetch(conn, entity, record_id)  # raises NotFound
         _check_unique(conn, entity, {**current, **changes}, exclude_id=record_id)
         _run(conn, f"UPDATE {entity} SET {assignments} WHERE id = ?", [*changes.values(), record_id])
     return get(entity, record_id)
@@ -289,8 +321,8 @@ def update(entity, record_id, data):
 
 def delete(entity, record_id):
     """Delete a record. Children are removed too (cascade)."""
-    get(entity, record_id)  # raises NotFound
-    with connect() as conn:
+    with connect(write=True) as conn:
+        _fetch(conn, entity, record_id)  # raises NotFound
         conn.execute(f"DELETE FROM {entity} WHERE id = ?", (record_id,))
 
 
@@ -303,7 +335,7 @@ def find(entity, value, parent_id=None):
     field, scope = _spec(entity)["unique"]
     if not isinstance(value, str) or not value.strip():
         raise Invalid(f"{field} must be a non-empty string")
-    sql = f"SELECT * FROM {entity} WHERE lower(trim({field})) = lower(trim(?))"
+    sql = f"SELECT * FROM {entity} WHERE fold({field}) = fold(?)"
     params = [value]
     if scope and parent_id is not None:
         sql += f" AND {scope} = ?"
@@ -322,11 +354,39 @@ def find(entity, value, parent_id=None):
 # ---------- hierarchy views ----------
 
 def tree(product_id):
-    """A product with its offerings, each with its SKUs."""
-    product = get("products", product_id)
-    product["offerings"] = list_all("offerings", product_id)
-    for offering in product["offerings"]:
-        offering["skus"] = list_all("skus", offering["id"])
+    """A product with its offerings, each with its SKUs.
+
+    One query, so the tree is a single consistent picture: a write that lands
+    while it is being read is either wholly in it or wholly absent."""
+    sql = """
+        SELECT p.id, p.name, p.description,
+               o.id AS o_id, o.name AS o_name, o.description AS o_description,
+               s.id AS s_id, s.sku_code, s.price, s.quantity
+        FROM products p
+        LEFT JOIN offerings o ON o.product_id = p.id
+        LEFT JOIN skus s ON s.offering_id = o.id
+        WHERE p.id = ?
+        ORDER BY o.id, s.id
+    """
+    with connect() as conn:
+        rows = conn.execute(sql, (product_id,)).fetchall()
+    if not rows:
+        raise NotFound(f"no products record with id {product_id}")
+    product = {"id": rows[0]["id"], "name": rows[0]["name"],
+               "description": rows[0]["description"], "offerings": []}
+    offerings = {}  # offering id -> its dict, in the order first seen
+    for row in rows:
+        if row["o_id"] is None:  # a product with no offerings: one row of NULLs
+            continue
+        if row["o_id"] not in offerings:
+            offerings[row["o_id"]] = {
+                "id": row["o_id"], "product_id": product_id, "name": row["o_name"],
+                "description": row["o_description"], "skus": []}
+            product["offerings"].append(offerings[row["o_id"]])
+        if row["s_id"] is not None:
+            offerings[row["o_id"]]["skus"].append({
+                "id": row["s_id"], "offering_id": row["o_id"], "sku_code": row["sku_code"],
+                "price": row["price"], "quantity": row["quantity"]})
     return product
 
 

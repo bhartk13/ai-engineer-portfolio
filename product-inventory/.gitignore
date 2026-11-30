@@ -6,6 +6,7 @@
 # Local data
 inventory.db
 *.db
+trajectories/
 
 # Python
 __pycache__/

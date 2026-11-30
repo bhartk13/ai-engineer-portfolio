@@ -23,6 +23,8 @@ deletes its SKUs.
 | `main.py` | REST API (FastAPI) that calls `service.py`; also serves the web UI at `/` |
 | `static/index.html` | Web UI: browse the hierarchy, create records, and chat with the agents |
 | `agents.py` | Orchestrator + analyst + editor agents that call `service.py` |
+| `tests/` | Tests that pin every rule in `service.py` (`python -m pytest`) |
+| `FINDINGS.md` | The rules list, the gaps found in it, and which one is still open |
 | `requirements.txt` | Dependencies |
 | `.env.example` | Settings template (only needed for the agents) |
 
@@ -121,12 +123,20 @@ agents alike:
 - No duplicates, ignoring case: product names and SKU codes are unique across
   the whole inventory, offering names are unique within their product. This
   is checked on create and on update, so a rename cannot collide either.
+  "Ignoring case" covers every alphabet ("CAFÉ" and "café" are the same
+  name), and it holds under load: each write takes the database's write lock
+  before it checks, so two simultaneous requests for the same name end as one
+  201 and one 409.
 - Prices and quantities cannot be negative; quantities are whole numbers.
 - A lookup by name (`service.find`, the agents' `find_record` tool) must match
   exactly one record. Several matches is an error, so an update or delete by
   name can never land on the wrong record.
 - Deletes target one id. Deleting a product removes its offerings and SKUs;
-  deleting an offering removes its SKUs.
+  deleting an offering removes its SKUs. Database triggers do this, so it
+  also holds for a delete made outside the app (for example in the `sqlite3`
+  shell).
+- The tree of a product is read in one query, so it is always one consistent
+  picture of the product, its offerings and its SKUs.
 
 ## Part 2: The multi-agent layer
 
@@ -161,6 +171,14 @@ for is queued and shown with Delete and Keep buttons, and only your click
 runs it (through the normal `DELETE` endpoint). The agent is told the delete
 is awaiting confirmation and reports that back to you.
 
+**Every request leaves a trajectory.** Each run writes a Markdown file to
+`trajectories/`, named by time and request, with every step in order: what
+the orchestrator delegated to which worker, each tool call with its input and
+result, what each agent said, and the final answer. The path is printed when
+the run ends (in the terminal, or in the server's console for the web UI).
+Tool results over 2,000 characters, such as a whole source file, are cut
+short in the log. Set `TRAJECTORY_DIR` in `.env` to write them elsewhere.
+
 ### How the CRUD app became a multi-agent app
 
 ```
@@ -176,7 +194,11 @@ is awaiting confirmation and reports that back to you.
  find_record  update_record  acts and the result after: near-
  get_tree     delete_record  duplicates, sku code pattern, odd
  low_stock     -> confirm    prices; fixes mechanical issues,
-                             asks you about judgment calls
+                             asks you about judgment calls;
+                             audits stored data and, for a value
+                             validation should have refused,
+                             reads the source (read_source) and
+                             proposes the code fix
           \       |        /
             service.py           same rules as the REST API
                  |
@@ -198,7 +220,9 @@ Four steps turned one into the other:
 
 ### Guardrails
 
-- Agents cannot run SQL. They can only call the seven tools, and the service
+- Agents cannot run SQL or change files. They can only call the seven data
+  tools, plus `read_source` for the reviewer (read-only, `service.py` and
+  `main.py` only), and the service
   rejects unknown tables, unknown fields, wrong types, negative numbers and
   duplicates (see Validation rules above). The editor is told to report a
   duplicate rather than work around it.
@@ -232,3 +256,80 @@ and a tool list. The orchestrator picks it up automatically.
 | `ANTHROPIC_API_KEY is not set`, or the assistant column says it is not configured | Create `.env` from `.env.example`, then restart the server |
 | `NotFoundError` mentioning the model | Set a model name your account can use in `.env` |
 | Start with empty data | Stop the server and delete `inventory.db` |
+
+## Known defect (left open on purpose)
+
+The app has one known defect. It is kept so the capstone demo can show an
+agentic workflow finding, pinning, fixing and verifying a real bug.
+`FINDINGS.md` has the rules list and the history of the gaps already closed.
+
+**G1: a price of `Infinity` or `NaN` gets past validation.** The only check on
+a number is "not negative" (`_clean` in `service.py`, `ge=0` in `main.py`),
+and neither value is negative.
+
+```bash
+# set up: a product, an offering, one good SKU
+curl -X POST localhost:8000/products/bulk -H "Content-Type: application/json" -d '{
+  "name": "Cloud Storage", "offerings": [{"name": "Business Plan", "skus": [
+    {"sku_code": "CS-BIZ-1TB-ANNUAL", "price": 4999, "quantity": 4}]}]}'
+
+# the defect: answers 500, but the SKU is saved
+curl -i -X POST localhost:8000/offerings/1/skus -H "Content-Type: application/json" \
+  -d '{"sku_code": "CS-BIZ-BAD-ANNUAL", "price": Infinity, "quantity": 1}'
+
+# from now on every read that includes that SKU fails with 500
+curl -i localhost:8000/products/1/tree
+curl -i "localhost:8000/reports/low-stock?threshold=10"
+```
+
+What happens:
+
+| Input | Through the API | Through `service.py` (the agents) |
+|---|---|---|
+| `Infinity` | 500, and the SKU **is saved**. Every later read of it (SKU list, tree, low-stock report, the web UI) answers 500, because JSON cannot carry `inf` | Saved and returned as `inf` |
+| `NaN` | 422; nothing is saved | Reported as a 409-style conflict ("already exists or breaks a rule") instead of invalid input, because SQLite stores NaN as NULL; nothing is saved |
+
+### Demo: the assistant finds it and proposes the fix
+
+The assistant will not save an Infinity price itself (its reviewer refuses
+the request), so the bad record comes in through the API, as a script or
+another system would send it.
+
+1. Run the three commands above. The SKU is saved and the tree answers 500.
+2. Ask the assistant, in the web UI or the terminal:
+
+   ```bash
+   python agents.py "Double-check the values of every SKU"
+   ```
+
+3. The reviewer reads every SKU, finds the Infinity price, reads
+   `service.py` and `main.py` with its read-only `read_source` tool, and
+   reports the check that let the value through with the corrected code. The
+   editor asks to delete the invalid SKU; you confirm.
+4. Paste the corrected code into `service.py` and `main.py`, restart the
+   server, and send the same `Infinity` request again. It now answers 422
+   and nothing is saved.
+
+No agent can write files: the reviewer proposes the fix and you apply it.
+
+Two tests in `tests/test_service.py` pin this behavior today
+(`test_finding_infinite_price_is_accepted`,
+`test_finding_nan_price_is_reported_as_conflict`). Fixing the defect means
+turning them into tests that expect `Invalid`.
+
+To remove a bad SKU after a demo run (the delete endpoint still works):
+
+```bash
+for id in $(sqlite3 inventory.db "SELECT id FROM skus WHERE price = 1e999;"); do
+  curl -s -o /dev/null -w "deleted sku $id: %{http_code}\n" -X DELETE localhost:8000/skus/$id
+done
+```
+
+## Tests
+
+```bash
+python -m pytest
+```
+
+Each test runs against its own empty database, so `inventory.db` is never
+touched.

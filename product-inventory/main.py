@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -47,6 +48,15 @@ def _handler(status):
 app.add_exception_handler(service.NotFound, _handler(404))
 app.add_exception_handler(service.Conflict, _handler(409))
 app.add_exception_handler(service.Invalid, _handler(422))
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError):
+    """422 for a request body that fails its model. FastAPI's own handler
+    echoes the rejected value back, and a value such as NaN cannot be written
+    as JSON, so it would answer 500. This one reports where and why only."""
+    detail = [{"type": e["type"], "loc": e["loc"], "msg": e["msg"]} for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 # ---------- request bodies ----------
