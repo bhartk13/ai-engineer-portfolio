@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 # USD per million tokens: (input, output, 5-minute cache write, cache read).
 # Prices change. Check https://platform.claude.com/docs/en/about-claude/pricing
@@ -48,7 +49,23 @@ def _bool(name: str, default: bool) -> bool:
     return default if raw is None else raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _load_env_file(path: Path) -> None:
+    """Read KEY=VALUE lines from a .env file. Variables already set in the environment win."""
+    if not path.is_file():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.removeprefix("export ").partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key.strip(), value)
+
+
 def load_settings() -> Settings:
+    _load_env_file(Path(__file__).resolve().parent.parent / ".env")
     d = Settings()
     return Settings(
         api_key=os.getenv("ANTHROPIC_API_KEY") or None,
