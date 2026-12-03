@@ -1,5 +1,5 @@
 [project]
-name = "support-agent"
+name = "support-agent-harness"
 version = "0.1.0"
 description = "A production-style tool-use agent on the Claude API"
 requires-python = ">=3.11"

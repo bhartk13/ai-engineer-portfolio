@@ -1,12 +1,14 @@
-# Support agent: a production-style tool-use app on the Claude API
+# Support agent harness: a production-style tool-use agent on the Claude API
 
 A customer support agent for a fictional electronics store. Claude answers
 customers by calling seven tools against a real (SQLite) order system: it looks
 up orders, searches policy, cancels orders, issues refunds and hands off to
 humans. Refunds above $50 pause the conversation until a supervisor approves.
 
-The model call is the easy part. This repo is about everything around it that
-you need before real users and real money are involved.
+The model call is the easy part. This repo is about the agent harness:
+everything around that call that you need before real users and real money are
+involved. The harness is written by hand on the `anthropic` client, with no
+agent framework, so every part of it is in this repo to read.
 
 ## Run it
 
@@ -24,7 +26,7 @@ Other entry points:
 python -m app.cli                         # same agent in the terminal
 pytest                                    # 35 tests, no network
 python -m evals.run_evals                 # behaviour evals against the real model
-docker build -t support-agent . && docker run -p 8000:8000 -e ANTHROPIC_API_KEY support-agent
+docker build -t support-agent-harness . && docker run -p 8000:8000 -e ANTHROPIC_API_KEY support-agent-harness
 ```
 
 Things to try: "Where is ORD-5002?", "Refund ORD-5005, it arrived scratched"
@@ -36,7 +38,7 @@ for approval), "Refund ORD-5003" (outside the 30-day window), "Refund ORD-6001"
 small keyword router (`DemoLLM`) that emits the same message shapes Claude
 does, so the UI, tools and approval flow can be exercised offline.
 
-## What it demonstrates
+## What the harness handles
 
 | Concern | How it is handled | Where |
 |---|---|---|
@@ -86,7 +88,7 @@ supervisor ── POST /approvals ──▶ Agent.resolve ──▶ run or deny,
 - **Tool errors are prompts.** "Refund refused: exceeds the refundable balance
   of $5.00. Retry with a smaller amount only if the customer agrees." gives the
   model a next step. "Error 400" does not.
-- **The loop yields events, not strings.** SSE, the CLI, the tests and the
+- **The harness yields events, not strings.** SSE, the CLI, the tests and the
   evals all consume the same stream.
 
 ## What was and was not verified
@@ -108,7 +110,7 @@ Check them against the pricing page before relying on the cost figures.
 
 ## Before real production
 
-This is a single-process reference. Known gaps, in order of importance:
+This is a single-process reference harness. Known gaps, in order of importance:
 
 - **Auth.** The demo lets the browser pick a customer and approve its own
   refunds. Real deployments take the customer id from a verified session and
@@ -125,7 +127,7 @@ This is a single-process reference. Known gaps, in order of importance:
 ## Layout
 
 ```
-app/agent.py           the loop, approvals, retries, guards
+app/agent.py           the harness core: loop, approvals, retries, guards
 app/llm.py             Anthropic SDK adapter and the demo stand-in
 app/tools/registry.py  schema generation and validation
 app/tools/support.py   the seven tools and their business rules
